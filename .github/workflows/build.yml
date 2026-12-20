@@ -17,6 +17,510 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.2
+      - name: Rebuild clean project tree
+        run: |
+          rm -rf app
+          mkdir -p app/src/main/res/values app/src/main/res/xml app/src/main/java/org/zw/helper/util
+
+          cat > settings.gradle << 'EOF'
+          rootProject.name = "pixelv2"
+          include ':app'
+          EOF
+
+          cat > build.gradle << 'EOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.2.0'
+                  classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.20'
+              }
+          }
+          allprojects { repositories { google(); mavenCentral() } }
+          EOF
+
+          cat > app/build.gradle << 'EOF'
+          apply plugin: 'com.android.application'
+          apply plugin: 'kotlin-android'
+
+          android {
+              namespace 'org.zw.helper.util'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "org.zw.helper.util"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes { release { minifyEnabled false } }
+          }
+          dependencies { }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <application
+                  android:label="Helper"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:excludeFromRecents="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".ScreenCaptureService"
+                      android:foregroundServiceType="mediaProjection"
+                      android:exported="false"/>
+                  <service android:name=".BotAccessibilityService"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml << 'EOF'
+          <resources>
+              <string name="acc_desc">System helper</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_service_config.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/acc_desc"/>
+          EOF
+
+          cat > app/src/main/java/org/zw/helper/util/MainActivity.kt << 'EOF'
+          package org.zw.helper.util
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class MainActivity : Activity() {
+              private val REQ = 100
+              private lateinit var mpm: MediaProjectionManager
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  mpm = getSystemService(MediaProjectionManager::class.java)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(Button(this).apply {
+                      text = "1. Enable helper"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "2. Start"
+                      setOnClickListener { startActivityForResult(mpm.createScreenCaptureIntent(), REQ) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "3. Stop"
+                      setOnClickListener {
+                          stopService(Intent(this, ScreenCaptureService::class.java))
+                      }
+                  })
+                  setContentView(root)
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req == REQ && res == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, ScreenCaptureService::class.java).apply {
+                          putExtra("resultCode", res)
+                          putExtra("data", data)
+                      })
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/org/zw/helper/util/BotAccessibilityService.kt << 'EOF'
+          package org.zw.helper.util
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.view.accessibility.AccessibilityEvent
+
+          class BotAccessibilityService : AccessibilityService() {
+              companion object {
+                  @Volatile var instance: BotAccessibilityService? = null
+                  @Volatile var currentPkg: String = ""
+              }
+
+              override fun onServiceConnected() { instance = this }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                      currentPkg = e.packageName?.toString() ?: ""
+                  }
+              }
+
+              override fun onInterrupt() {}
+
+              fun dispatch(g: GestureDescription): Boolean = dispatchGesture(g, null, null)
+          }
+          EOF
+
+          cat > app/src/main/java/org/zw/helper/util/AimController.kt << 'EOF'
+          package org.zw.helper.util
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import java.util.Random
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          class AimController {
+              var outlineR = 255
+              var outlineG = 60
+              var outlineB = 60
+              var tolerance = 60
+              var fovRadius = 380f
+
+              private val rng = Random()
+              private var aimOffsetX = 0f
+              private var aimOffsetY = 0f
+
+              @Volatile var targetDx = 0f
+              @Volatile var targetDy = 0f
+              @Volatile var hasTarget = false
+              @Volatile var targetFirstSeenMs = 0L
+              @Volatile var targetLastMoveMs = 0L
+
+              private var lastScanMs = 0L
+              private var lastBestX = 0f
+              private var lastBestY = 0f
+
+              fun shouldProcess(): Boolean {
+                  val pkg = BotAccessibilityService.currentPkg.lowercase()
+                  return pkg.contains("netease") || pkg.contains("g93na")
+              }
+
+              fun process(bmp: Bitmap) {
+                  val now = System.currentTimeMillis()
+                  if (now - lastScanMs < 40 + rng.nextInt(20)) return
+                  lastScanMs = now
+
+                  val w = bmp.width
+                  val h = bmp.height
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  val stride = 4 + rng.nextInt(3)
+
+                  var bestX = 0f
+                  var bestY = 0f
+                  var bestD = fovRadius
+                  var found = false
+
+                  var y = 0
+                  while (y < h) {
+                      var x = 0
+                      while (x < w) {
+                          val p = bmp.getPixel(x, y)
+                          if (Color.alpha(p) >= 200) {
+                              val r = Color.red(p)
+                              val g = Color.green(p)
+                              val b = Color.blue(p)
+                              if (abs(r - outlineR) < tolerance &&
+                                  abs(g - outlineG) < tolerance &&
+                                  abs(b - outlineB) < tolerance) {
+                                  val d = hypot((x - cx).toDouble(), (y - cy).toDouble()).toFloat()
+                                  if (d < bestD) {
+                                      bestD = d; bestX = x.toFloat(); bestY = y.toFloat()
+                                      found = true
+                                  }
+                              }
+                          }
+                          x += stride
+                      }
+                      y += stride
+                  }
+
+                  if (!found) {
+                      if (hasTarget) {
+                          hasTarget = false
+                          aimOffsetX = 0f; aimOffsetY = 0f
+                      }
+                      return
+                  }
+
+                  if (!hasTarget) {
+                      targetFirstSeenMs = now
+                      aimOffsetX = (rng.nextFloat() - 0.5f) * 7f
+                      aimOffsetY = (rng.nextFloat() - 0.5f) * 7f
+                  }
+
+                  if (abs(bestX - lastBestX) > 4 || abs(bestY - lastBestY) > 4) {
+                      targetLastMoveMs = now
+                      lastBestX = bestX
+                      lastBestY = bestY
+                  }
+
+                  hasTarget = true
+                  targetDx = (bestX - cx) + aimOffsetX
+                  targetDy = (bestY - cy) + aimOffsetY
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/org/zw/helper/util/DragLockAim.kt << 'EOF'
+          package org.zw.helper.util
+
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import java.util.Random
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          class DragLockAim(
+              private val svc: BotAccessibilityService,
+              private val aim: AimController
+          ) {
+              private val rng = Random()
+              private val gain = 0.32f + rng.nextFloat() * 0.16f
+              private val deadzone = 4f + rng.nextFloat() * 4f
+              private val reactionDelayMs = 40 + rng.nextInt(70)
+
+              private var anchorX = 0f
+              private var anchorY = 0f
+              private var anchorSet = false
+
+              @Volatile var running = false
+              @Volatile var enabled = true
+
+              private var fingerX = 0f
+              private var fingerY = 0f
+              private var active = false
+              private var stroke: GestureDescription.StrokeDescription? = null
+              private var gestureStartWall = 0L
+              private var nextStartMs = 0L
+
+              fun setAnchor(x: Float, y: Float) {
+                  anchorX = x; anchorY = y; anchorSet = true
+              }
+
+              fun start() {
+                  running = true
+                  Thread {
+                      while (running) {
+                          try { tick() } catch (_: Throwable) {}
+                          Thread.sleep(8)
+                      }
+                  }.apply { isDaemon = true }.start()
+              }
+
+              fun stop() {
+                  running = false
+                  releaseGesture()
+              }
+
+              private fun tick() {
+                  if (!enabled || !aim.shouldProcess()) {
+                      releaseGesture(); return
+                  }
+                  if (!anchorSet) return
+
+                  if (active && System.currentTimeMillis() - gestureStartWall > 55_000L) {
+                      releaseGesture()
+                  }
+
+                  if (!aim.hasTarget) {
+                      releaseGesture(); return
+                  }
+
+                  val now = System.currentTimeMillis()
+                  if (now - aim.targetFirstSeenMs < reactionDelayMs) return
+
+                  var dx = aim.targetDx.coerceIn(-320f, 320f)
+                  var dy = aim.targetDy.coerceIn(-320f, 320f)
+                  if (abs(dx) < deadzone) dx = 0f
+                  if (abs(dy) < deadzone) dy = 0f
+
+                  val jx = (rng.nextFloat() - 0.5f) * 1.5f
+                  val jy = (rng.nextFloat() - 0.5f) * 1.5f
+
+                  val mx = dx * gain + jx
+                  val my = dy * gain + jy
+                  val strokeMs = (70 + rng.nextInt(41)).toLong()
+
+                  if (!active) {
+                      fingerX = anchorX
+                      fingerY = anchorY
+                      val path = bezierPath(fingerX, fingerY, fingerX + mx, fingerY + my)
+                      val s = GestureDescription.StrokeDescription(path, 0, strokeMs, true)
+                      val g = GestureDescription.Builder().addStroke(s).build()
+                      if (svc.dispatch(g)) {
+                          stroke = s
+                          fingerX += mx
+                          fingerY += my
+                          active = true
+                          gestureStartWall = System.currentTimeMillis()
+                          nextStartMs = strokeMs
+                      }
+                      return
+                  }
+
+                  if (aim.targetLastMoveMs > 0 && System.currentTimeMillis() - aim.targetLastMoveMs > 4000L) {
+                      releaseGesture(); return
+                  }
+
+                  val wallNext = gestureStartWall + nextStartMs
+                  if (System.currentTimeMillis() >= wallNext - 24) {
+                      val s = stroke ?: return
+                      val path = bezierPath(fingerX, fingerY, fingerX + mx, fingerY + my)
+                      val cont = s.continueStroke(path, nextStartMs, strokeMs, true)
+                      val g = GestureDescription.Builder().addStroke(cont).build()
+                      if (svc.dispatch(g)) {
+                          stroke = cont
+                          fingerX += mx
+                          fingerY += my
+                          nextStartMs += strokeMs
+                      } else {
+                          releaseGesture()
+                      }
+                  }
+              }
+
+              private fun bezierPath(x0: Float, y0: Float, x1: Float, y1: Float): Path {
+                  val dx = x1 - x0
+                  val dy = y1 - y0
+                  val len = hypot(dx, dy)
+                  if (len < 0.5f) {
+                      return Path().apply {
+                          moveTo(x0, y0)
+                          lineTo(x0 + 0.01f, y0 + 0.01f)
+                      }
+                  }
+                  val perpX = -dy / len
+                  val perpY = dx / len
+                  val curve = (rng.nextFloat() - 0.5f) * len * 0.12f
+                  val cx = (x0 + x1) * 0.5f + perpX * curve
+                  val cy = (y0 + y1) * 0.5f + perpY * curve
+                  return Path().apply {
+                      moveTo(x0, y0)
+                      quadraticBezierTo(cx, cy, x1, y1)
+                  }
+              }
+
+              private fun releaseGesture() {
+                  if (!active) return
+                  val s = stroke
+                  if (s != null) {
+                      val endPath = Path().apply {
+                          moveTo(fingerX, fingerY)
+                          lineTo(fingerX + 0.01f, fingerY + 0.01f)
+                      }
+                      val end = s.continueStroke(endPath, nextStartMs, 16, false)
+                      svc.dispatch(GestureDescription.Builder().addStroke(end).build())
+                  }
+                  active = false
+                  stroke = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/org/zw/helper/util/ScreenCaptureService.kt << 'EOF'
+          package org.zw.helper.util
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.IBinder
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import java.util.Random
+
+          class ScreenCaptureService : Service() {
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private val aim = AimController()
+              private var drag: DragLockAim? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val ch = NotificationChannel("svc", "svc", NotificationManager.IMPORTANCE_LOW)
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+                  val notif = Notification.Builder(this, "svc")
+                      .setContentTitle("Helper")
+                      .setContentText("Running")
+                      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                      .build()
+                  startForeground(1, notif)
+
+                  val code = intent?.getIntExtra("resultCode", 0) ?: 0
+                  val data = intent?.getParcelableExtra<Intent>("data") ?: return START_STICKY
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projection = mpm.getMediaProjection(code, data)
+
+                  val dm = DisplayMetrics()
+                  (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+
+                  val rng = Random()
+                  val safeX = dm.widthPixels * (0.58f + rng.nextFloat() * 0.14f)
+                  val safeY = dm.heightPixels * (0.42f + rng.nextFloat() * 0.18f)
+
+                  BotAccessibilityService.instance?.let { svc ->
+                      drag = DragLockAim(svc, aim).apply {
+                          setAnchor(safeX, safeY)
+                          start()
+                      }
+                  }
+
+                  reader = ImageReader.newInstance(
+                      dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
+                  projection?.createVirtualDisplay(
+                      "svc", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader?.surface, null, null)
+
+                  reader?.setOnImageAvailableListener({ r ->
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      try {
+                          val plane = img.planes[0]
+                          val w = plane.rowStride / plane.pixelStride
+                          val bmp = Bitmap.createBitmap(w, img.height, Bitmap.Config.ARGB_8888)
+                          bmp.copyPixelsFromBuffer(plane.buffer)
+                          aim.process(bmp)
+                      } finally { img.close() }
+                  }, null)
+
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  drag?.stop()
+                  projection?.stop()
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
