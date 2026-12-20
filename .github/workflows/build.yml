@@ -169,7 +169,7 @@ jobs:
                   root.addView(Button(this).apply {
                       text = "3. Stop"
                       setOnClickListener {
-                          stopService(Intent(this, ScreenCaptureService::class.java))
+                          stopService(Intent(this@MainActivity, ScreenCaptureService::class.java))
                       }
                   })
                   setContentView(root)
@@ -178,7 +178,7 @@ jobs:
               override fun onActivityResult(req: Int, res: Int, data: Intent?) {
                   super.onActivityResult(req, res, data)
                   if (req == REQ && res == RESULT_OK && data != null) {
-                      startForegroundService(Intent(this, ScreenCaptureService::class.java).apply {
+                      startForegroundService(Intent(this@MainActivity, ScreenCaptureService::class.java).apply {
                           putExtra("resultCode", res)
                           putExtra("data", data)
                       })
@@ -451,7 +451,7 @@ jobs:
                   val cy = (y0 + y1) * 0.5f + perpY * curve
                   return Path().apply {
                       moveTo(x0, y0)
-                      quadraticBezierTo(cx, cy, x1, y1)
+                      cubicTo(cx, cy, cx, cy, x1, y1)
                   }
               }
 
